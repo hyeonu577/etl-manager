@@ -4,15 +4,23 @@ Canvas 파일을 NAS(Synology)에 SFTP로 저장한다.
 받는 동안에는 Synology Drive가 동기화하지 않는 임시 폴더에 쓰고, 다 받은 뒤 강의 폴더로 옮긴다.
 연결은 실행 한 번 동안 하나만 쓰며, main이 끝날 때 close()로 닫는다.
 """
+import base64
 import os
 import socket
 import stat
 import threading
+import time
+import uuid
 from dataclasses import dataclass
 from typing import Iterable
 
-import paramiko
 import xxhash
+
+try:
+    import paramiko
+except ImportError:
+    # paramiko가 없어도 다른 알림은 보내야 하므로 NAS 저장만 실패시킨다.
+    paramiko = None
 
 from nas_path import NAS_ROOT, is_same_name_candidate, match_folder, next_free_name
 
@@ -23,7 +31,9 @@ SFTP_OPERATION_TIMEOUT = 60
 SFTP_KEEPALIVE = 30
 SFTP_SETUP_TIMEOUT = 60
 READ_CHUNK_SIZE = 1024 * 1024
-ENV_NAMES = ('NAS_HOST', 'NAS_SFTP_PORT', 'NAS_HYEONU_ID', 'NAS_HYEONU_PASSWORD')
+# 이보다 오래된 임시 파일은 끝나지 않은 이전 실행이 남긴 것으로 보고 지운다.
+STALE_PART_SECONDS = 24 * 60 * 60
+ENV_NAMES = ('NAS_HOST', 'NAS_SFTP_PORT', 'NAS_HYEONU_ID', 'NAS_HYEONU_PASSWORD', 'NAS_HOST_KEY')
 
 # 실행(프로세스) 한 번 동안만 유지되는 연결과 접속 실패
 _connection = None
@@ -56,6 +66,9 @@ def connect_from_env():
         port = int(values['NAS_SFTP_PORT'])
     except ValueError:
         raise NasUploadError('NAS 환경 변수 오류: NAS_SFTP_PORT') from None
+    if paramiko is None:
+        raise NasUploadError('NAS 접속 실패: paramiko가 설치되지 않음')
+    host_key = _parse_host_key(values['NAS_HOST_KEY'])
 
     sock = None
     transport = None
@@ -68,7 +81,9 @@ def connect_from_env():
         watchdog.daemon = True
         watchdog.start()
         try:
-            transport.connect(username=values['NAS_HYEONU_ID'], password=values['NAS_HYEONU_PASSWORD'])
+            # 서버 키가 고정해 둔 키와 다르면 비밀번호를 보내기 전에 실패한다.
+            transport.connect(hostkey=host_key, username=values['NAS_HYEONU_ID'],
+                              password=values['NAS_HYEONU_PASSWORD'])
             # create_connection의 타임아웃은 TCP 접속에만 걸리므로 접속 뒤의 작업에도 시간 제한을 둔다.
             transport.set_keepalive(SFTP_KEEPALIVE)
             sftp = paramiko.SFTPClient.from_transport(transport)
@@ -82,6 +97,16 @@ def connect_from_env():
         elif sock is not None:
             sock.close()
         raise NasUploadError(f'NAS 접속 실패: {type(e).__name__}') from None
+
+
+def _parse_host_key(line):
+    """known_hosts 형식의 '키종류 base64' 문자열(예: 'ssh-ed25519 AAAA...')을 읽는다."""
+    try:
+        key_type, key_data = line.split()[:2]
+        return paramiko.PKey.from_type_string(key_type, base64.b64decode(key_data, validate=True))
+    except Exception:
+        # 형식 오류, 모르는 키 종류(UnknownKeyType) 등 어떤 이유든 설정 오류로 본다.
+        raise NasUploadError('NAS 환경 변수 오류: NAS_HOST_KEY') from None
 
 
 def _get_sftp():
@@ -141,9 +166,18 @@ def _ensure_child_dir(sftp, parent, wanted):
     return path
 
 
+def _remove_stale_parts(sftp):
+    """끝나지 않은 이전 실행이 남긴 오래된 임시 파일을 지운다. 진행 중인 다른 실행의 것은 두다."""
+    cutoff = time.time() - STALE_PART_SECONDS
+    for entry in sftp.listdir_attr(NAS_STAGING_DIR):
+        if entry.filename.endswith('.part') and entry.st_mtime is not None and entry.st_mtime < cutoff:
+            _remove_quietly(sftp, f'{NAS_STAGING_DIR}/{entry.filename}')
+
+
 def _download_to(sftp, part_path, expected_size, chunks):
     """chunks를 part_path에 쓰고 내용 해시를 돌려준다."""
     _ensure_dir(sftp, NAS_STAGING_DIR)
+    _remove_stale_parts(sftp)
     hasher = xxhash.xxh3_128()
     received = 0
     with sftp.open(part_path, 'wb') as remote_file:
@@ -162,6 +196,10 @@ def _download_to(sftp, part_path, expected_size, chunks):
             received += len(chunk)
     if received != expected_size:
         raise NasUploadError(f'크기 불일치: 받은 {received}바이트, 예상 {expected_size}바이트')
+    # 파이프라인 쓰기의 실패 응답은 paramiko가 확인하지 않으므로 NAS에 실제로 쓰인 크기를 본다.
+    stored = sftp.stat(part_path).st_size
+    if stored != expected_size:
+        raise NasUploadError(f'크기 불일치: NAS에 쓰인 {stored}바이트, 예상 {expected_size}바이트')
     return hasher.hexdigest()
 
 
@@ -180,7 +218,9 @@ def _hash_remote(sftp, path):
 def _find_identical(sftp, course_path, entries, file_name, size, content_hash):
     """같은 이름(번호 붙은 사본 포함)이고 내용도 같은 파일의 경로를 돌려준다. 없으면 None."""
     for entry in sorted(entries, key=lambda entry: entry.filename):
-        if not is_same_name_candidate(entry.filename, file_name) or entry.st_size != size:
+        if stat.S_ISDIR(entry.st_mode) or not is_same_name_candidate(entry.filename, file_name):
+            continue
+        if entry.st_size != size:
             continue
         path = f'{course_path}/{entry.filename}'
         if _hash_remote(sftp, path) == content_hash:
@@ -202,7 +242,8 @@ def save_file(semester_dir: str, course_title: str, file_name: str, file_id: int
     어떤 실패든 NasUploadError로 알린다.
     """
     sftp = _get_sftp()
-    part_path = f'{NAS_STAGING_DIR}/{file_id}.part'
+    # 실행이 겹쳐도 서로의 임시 파일을 덮어쓰거나 옮기지 않도록 시도마다 다른 이름을 쓴다.
+    part_path = f'{NAS_STAGING_DIR}/{file_id}.{uuid.uuid4().hex}.part'
     try:
         content_hash = _download_to(sftp, part_path, expected_size, chunks)
         semester_path = _ensure_child_dir(sftp, NAS_ROOT, semester_dir)
@@ -224,7 +265,7 @@ def save_file(semester_dir: str, course_title: str, file_name: str, file_id: int
         error = NasUploadError(f'NAS 저장 실패: {type(e).__name__}')
         if _is_connection_broken(e):
             # 멈춘 연결을 계속 쓰면 파일마다 시간 제한만큼 기다린다. 임시 파일은 Drive 밖이라
-            # 지우지 않고 남겨 두며, 다음 실행이 같은 이름으로 덮어쓴다.
+            # 지우지 않고 남겨 두며, 하루가 지나면 다음 업로드가 지운다.
             _drop_connection(error)
         else:
             _remove_quietly(sftp, part_path)

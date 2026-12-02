@@ -26,6 +26,13 @@ class NasPathTest(unittest.TestCase):
         self.assertIsNone(parse_course_name('Canvas 사용 안내'))
         self.assertIsNone(parse_course_name('2026-5 이상한 학기 (001)'))
 
+    def test_slash_in_course_title_is_replaced(self):
+        # '/'가 그대로 남으면 엉뚱한 폴더 아래에 하위 폴더가 생긴다.
+        self.assertEqual(parse_course_name('2026-1 물리학/화학 (011)'), ('2026년 1학기', '물리학_화학'))
+
+    def test_dot_course_title_is_unknown(self):
+        self.assertIsNone(parse_course_name('2026-1 .. (011)'))
+
     def test_course_folder_is_matched_ignoring_spaces(self):
         self.assertEqual(match_folder(['물리학1', '역학'], '물리학 1'), '물리학1')
         self.assertEqual(match_folder(['연구윤리'], '연구 윤리'), '연구윤리')

@@ -16,7 +16,7 @@ New course files are saved to the NAS under `/home/Drive/서울대/대학원/<YY
 
 - Each saved file gets an email and a Todoist task "… 저장 확인" due today, with the NAS path, eTL link and size.
 - If a file with the same name and the same content is already in the course folder (for example the same handout posted to another section), it is not saved again and gets no task. A same-named file with different content is saved as `name (2).ext`; nothing on the NAS is overwritten.
-- Files are written to `/home/.etl-upload/` first (outside the Synology Drive folder) and moved into place only when complete.
+- Files are written to `/home/.etl-upload/` first (outside the Synology Drive folder), checked against the size actually stored on the NAS, and moved into place only when complete. Staging files left by interrupted runs are removed after a day.
 - Files over 200 MB, files from courses whose semester cannot be read, and files whose upload failed three runs in a row get a "… 수동 다운로드" task with the eTL link instead.
 - The first two failures are only logged. A file that reaches its third failure is reported to the health check as failed (`/fail`) once; if that run stops early, the next run reports it.
 
@@ -55,6 +55,7 @@ Set the following variables in a `.env` file:
 | `NAS_SFTP_PORT` | NAS SFTP port |
 | `NAS_HYEONU_ID` | NAS user name |
 | `NAS_HYEONU_PASSWORD` | NAS password |
+| `NAS_HOST_KEY` | NAS SSH host key, `<type> <base64>` as in `known_hosts` (e.g. from `ssh-keyscan -p <port> <host>`); the connection is refused if the server key differs |
 
 ## Dependencies
 

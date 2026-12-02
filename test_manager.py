@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+import requests
 import xxhash
 from canvasapi.exceptions import Forbidden
 
@@ -556,6 +557,24 @@ class UploadFailureTest(ProcessFilesTestCase):
         self.assertEqual(self.add_todolist.call_args.kwargs['name'], '2026-2 응용전산물리 (001) Ch06.pdf 저장 확인')
 
 
+class PingTestTest(unittest.TestCase):
+    def setUp(self):
+        for patcher in (mock.patch.object(manager.time, 'sleep'), contextlib.redirect_stdout(io.StringIO())):
+            patcher.__enter__()
+            self.addCleanup(patcher.__exit__, None, None, None)
+
+    def test_http_error_response_is_not_a_successful_ping(self):
+        # /fail 보고가 503으로 거절됐는데 성공으로 보면 보고 대기 기록이 지워진다.
+        response = mock.Mock()
+        response.raise_for_status.side_effect = requests.HTTPError('503')
+        with mock.patch.object(manager.requests, 'post', return_value=response):
+            self.assertFalse(manager.ping_test('https://hc.example/abc/fail', 'message'))
+
+    def test_successful_response_is_a_successful_ping(self):
+        with mock.patch.object(manager.requests, 'get', return_value=mock.Mock()):
+            self.assertTrue(manager.ping_test('https://hc.example/abc'))
+
+
 class FormatSizeTest(unittest.TestCase):
     def test_sizes_are_shown_in_binary_units(self):
         self.assertEqual(manager.format_size(512), '512 B')
@@ -669,6 +688,22 @@ class MainTest(ManagerTestCase):
         manager.main()
 
         self.assertNotEqual(manager.list_unreported_give_ups(), [])
+
+    def test_give_up_whose_notice_was_interrupted_is_not_uploaded_after_it_is_reported(self):
+        # 수동 안내와 보고 대기 표시는 남았지만 해시를 기록하기 전에 멈췄고,
+        # 다음 실행에서는 그 파일이 보이지 않아 보고만 됐다.
+        for _ in range(3):
+            manager.record_upload_failure(9001, str(UPLOAD_ERROR))
+        manager.mark_gave_up(9001, f'{FILE_TEXT} NAS 저장 3회 연속 실패: {UPLOAD_ERROR}')
+        self.get_lectures.return_value = []
+        manager.main()
+        self.assertEqual(self.pinged_urls()[-1], 'https://hc.example/abc/fail')
+
+        self.get_files.return_value = [canvas_file()]
+        manager.main()
+
+        self.save_file.assert_not_called()
+        self.assertEqual(self.pinged_urls()[-1], 'https://hc.example/abc')
 
     def test_nas_connection_is_closed_at_the_end_of_the_run(self):
         manager.main()

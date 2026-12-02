@@ -2,6 +2,7 @@ import os
 import posixpath
 import stat
 import threading
+import time
 import unicodedata
 import unittest
 from types import SimpleNamespace
@@ -40,7 +41,11 @@ class FakeRemoteFile:
 
     def write(self, data):
         self.sftp.check()
-        self.sftp.files[self.path] += data
+        stored = self.sftp.files[self.path] + data
+        if self.sftp.max_stored_bytes is not None:
+            # 파이프라인 쓰기의 실패 응답은 paramiko가 확인하지 않아 조용히 덜 쓰인다.
+            stored = stored[:self.sftp.max_stored_bytes]
+        self.sftp.files[self.path] = stored
 
     def read(self, size=-1):
         self.sftp.check()
@@ -68,6 +73,9 @@ class FakeSftp:
         self.dirs = {'/home', '/home/Drive', '/home/Drive/서울대', NAS_ROOT, f'{NAS_ROOT}/{SEM}', COURSE_DIR}
         self.fail_with = None
         self.operations = 0
+        self.max_stored_bytes = None
+        self.mtimes = {}
+        self.opened_for_write = []
 
     def check(self):
         self.operations += 1
@@ -92,7 +100,8 @@ class FakeSftp:
         for child, content in self.files.items():
             if posixpath.dirname(child) == path:
                 entries.append(SimpleNamespace(filename=posixpath.basename(child), st_size=len(content),
-                                               st_mode=stat.S_IFREG | 0o644))
+                                               st_mode=stat.S_IFREG | 0o644,
+                                               st_mtime=self.mtimes.get(child, time.time())))
         return entries
 
     def stat(self, path):
@@ -117,6 +126,7 @@ class FakeSftp:
             raise FileNotFoundError(path)
         if mode == 'wb':
             self.files[path] = b''
+            self.opened_for_write.append(path)
         elif path not in self.files:
             raise FileNotFoundError(path)
         return FakeRemoteFile(self, path, mode)
@@ -191,6 +201,37 @@ class SaveFileTest(unittest.TestCase):
         self.assertEqual(result, SaveResult('saved', f'{COURSE_DIR}/a (2).pdf', h(b'hello')))
         self.assertEqual(self.fake.files[f'{COURSE_DIR}/a.pdf'], b'world')
 
+    def test_write_the_nas_silently_dropped_is_an_upload_error(self):
+        self.fake.max_stored_bytes = 2
+        with self.assertRaisesRegex(NasUploadError, '크기 불일치'):
+            nas.save_file(SEM, '물리학 1', 'a.pdf', 7, 5, [b'he', b'llo'])
+        self.assertNotIn(f'{COURSE_DIR}/a.pdf', self.fake.files)
+        self.assertEqual(self.fake.files_under(NAS_STAGING_DIR), [])
+
+    def test_each_attempt_writes_its_own_staging_file(self):
+        # 실행이 겹쳐도 다른 실행의 임시 파일을 덮어쓰거나 옮기지 않는다.
+        nas.save_file(SEM, '물리학 1', 'a.pdf', 7, 1, [b'x'])
+        nas.save_file(SEM, '물리학 1', 'b.pdf', 7, 1, [b'y'])
+        first, second = self.fake.opened_for_write
+        self.assertNotEqual(first, second)
+
+    def test_stale_staging_files_are_removed_and_fresh_ones_left_alone(self):
+        fresh = f'{NAS_STAGING_DIR}/7.other-run.part'
+        stale = f'{NAS_STAGING_DIR}/8.old-run.part'
+        self.fake.dirs.add(NAS_STAGING_DIR)
+        self.fake.files[fresh] = b'he'
+        self.fake.files[stale] = b'he'
+        self.fake.mtimes[stale] = time.time() - 2 * 24 * 3600
+
+        nas.save_file(SEM, '물리학 1', 'a.pdf', 7, 1, [b'x'])
+
+        self.assertEqual(self.fake.files_under(NAS_STAGING_DIR), [fresh])
+
+    def test_directory_with_the_same_name_is_not_a_candidate(self):
+        self.fake.dirs.add(f'{COURSE_DIR}/README')
+        result = nas.save_file(SEM, '물리학 1', 'README', 11, 0, [])
+        self.assertEqual(result, SaveResult('saved', f'{COURSE_DIR}/README (2)', h(b'')))
+
     def test_size_mismatch_is_an_upload_error_and_leaves_no_part_file(self):
         with self.assertRaisesRegex(NasUploadError, '크기 불일치'):
             nas.save_file(SEM, '물리학 1', 'a.pdf', 7, 10, [b'hello'])
@@ -258,7 +299,39 @@ class SaveFileTest(unittest.TestCase):
 class ConnectTest(unittest.TestCase):
     """connect_from_env 자체 (패치하지 않음)"""
 
-    ENV = {'NAS_HOST': 'h', 'NAS_SFTP_PORT': '22', 'NAS_HYEONU_ID': 'u', 'NAS_HYEONU_PASSWORD': 'p'}
+    HOST_KEY = nas.paramiko.RSAKey.generate(1024)
+    ENV = {'NAS_HOST': 'h', 'NAS_SFTP_PORT': '22', 'NAS_HYEONU_ID': 'u', 'NAS_HYEONU_PASSWORD': 'p',
+           'NAS_HOST_KEY': f'{HOST_KEY.get_name()} {HOST_KEY.get_base64()}'}
+
+    def test_missing_host_key_is_an_upload_error(self):
+        env = {name: value for name, value in self.ENV.items() if name != 'NAS_HOST_KEY'}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaisesRegex(NasUploadError, 'NAS_HOST_KEY'):
+                nas.connect_from_env()
+
+    def test_invalid_host_key_is_an_upload_error(self):
+        for value in ('not-a-key', 'ssh-foo AAAA', 'ssh-ed25519 AAAA'):
+            with self.subTest(value=value), mock.patch.dict(os.environ, dict(self.ENV, NAS_HOST_KEY=value), clear=True):
+                with self.assertRaisesRegex(NasUploadError, 'NAS_HOST_KEY'):
+                    nas.connect_from_env()
+
+    def test_server_is_verified_against_the_pinned_host_key(self):
+        # 비밀번호를 보내기 전에 NAS의 서버 키가 맞는지 확인해야 다른 서버가 가로채지 못한다.
+        with mock.patch.dict(os.environ, self.ENV, clear=True), \
+             mock.patch.object(nas.socket, 'create_connection'), \
+             mock.patch.object(nas.paramiko, 'Transport') as transport_class, \
+             mock.patch.object(nas.paramiko.SFTPClient, 'from_transport'):
+            nas.connect_from_env()
+        hostkey = transport_class.return_value.connect.call_args.kwargs['hostkey']
+        self.assertEqual(hostkey.asbytes(), self.HOST_KEY.asbytes())
+
+    def test_missing_paramiko_is_an_upload_error(self):
+        # paramiko가 없는 환경에서도 다른 알림은 계속 보내야 하므로 NAS 저장만 실패시킨다.
+        with mock.patch.dict(os.environ, self.ENV, clear=True), \
+             mock.patch.object(nas.socket, 'create_connection'), \
+             mock.patch.object(nas, 'paramiko', None):
+            with self.assertRaisesRegex(NasUploadError, 'paramiko'):
+                nas.connect_from_env()
 
     def test_missing_env_is_an_upload_error_naming_the_variable(self):
         env = {'NAS_HOST': 'h', 'NAS_SFTP_PORT': '22', 'NAS_HYEONU_ID': 'u'}

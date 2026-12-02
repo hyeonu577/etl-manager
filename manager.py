@@ -99,7 +99,8 @@ def init_db():
                 count INTEGER,
                 last_error TEXT,
                 updated_at TEXT,
-                gave_up_message TEXT
+                gave_up_message TEXT,
+                reported INTEGER NOT NULL DEFAULT 0
             )
         ''')
         conn.commit()
@@ -205,9 +206,15 @@ def clear_upload_failure(file_id):
 
 
 def mark_gave_up(file_id, message):
-    """수동 안내로 넘긴 파일을 헬스체크 보고 대기로 표시한다. main이 보고한 뒤 지운다."""
+    """
+    수동 안내로 넘긴 파일을 헬스체크 보고 대기로 표시한다. 이미 표시한 파일은 다시 보고하지 않는다.
+    행은 보고한 뒤에도 남겨 두어, 그 파일을 다시 만나도 업로드하지 않는다.
+    """
     with sqlite3.connect(get_db_path()) as conn:
-        conn.execute('UPDATE upload_failures SET gave_up_message = ? WHERE file_id = ?', (message, file_id))
+        conn.execute(
+            'UPDATE upload_failures SET gave_up_message = ? WHERE file_id = ? AND gave_up_message IS NULL',
+            (message, file_id),
+        )
         conn.commit()
 
 
@@ -215,8 +222,15 @@ def list_unreported_give_ups():
     with sqlite3.connect(get_db_path()) as conn:
         return conn.execute(
             'SELECT file_id, gave_up_message FROM upload_failures '
-            'WHERE gave_up_message IS NOT NULL ORDER BY file_id'
+            'WHERE gave_up_message IS NOT NULL AND reported = 0 ORDER BY file_id'
         ).fetchall()
+
+
+def mark_give_ups_reported(file_ids):
+    with sqlite3.connect(get_db_path()) as conn:
+        conn.executemany('UPDATE upload_failures SET reported = 1 WHERE file_id = ?',
+                         [(file_id,) for file_id in file_ids])
+        conn.commit()
 
 
 def send_once(step_key, title, send):
@@ -331,9 +345,11 @@ def ping_test(url, message=None):
     for attempt in range(1, max_retries + 1):
         try:
             if message:
-                requests.post(url, data=message.encode('utf-8'), timeout=10)
+                response = requests.post(url, data=message.encode('utf-8'), timeout=10)
             else:
-                requests.get(url, timeout=10)
+                response = requests.get(url, timeout=10)
+            # 헬스체크가 거절한 보고(5xx 등)는 성공으로 보지 않는다.
+            response.raise_for_status()
             return True
         except requests.RequestException as e:
             print(f"Ping failed (attempt {attempt}/{max_retries}): {e}")
@@ -625,8 +641,7 @@ def main():
         if failures:
             reported = ping_test(os.getenv('HEALTHCHECK_ETL_MANAGER') + '/fail', '\n'.join(failures))
             if reported:
-                for file_id, _ in give_ups:
-                    clear_upload_failure(file_id)
+                mark_give_ups_reported(file_id for file_id, _ in give_ups)
         else:
             ping_test(os.getenv('HEALTHCHECK_ETL_MANAGER'))
     finally:

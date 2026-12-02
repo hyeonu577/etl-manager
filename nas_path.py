@@ -24,12 +24,18 @@ def parse_course_name(course_name: str) -> tuple[str, str] | None:
     match = TERM_CODE_PATTERN.match(course_name)
     if match:
         year, code, title = match.groups()
-        return f'{year}년 {SEMESTER_LABELS[code]}', title
-    match = ACADEMIC_YEAR_PATTERN.match(course_name)
-    if match:
-        year, semester, title = match.groups()
-        return f'{year}년 {semester}학기', title
-    return None
+        semester = f'{year}년 {SEMESTER_LABELS[code]}'
+    else:
+        match = ACADEMIC_YEAR_PATTERN.match(course_name)
+        if not match:
+            return None
+        year, number, title = match.groups()
+        semester = f'{year}년 {number}학기'
+    # 강의 이름은 폴더 이름이 되므로 경로를 바꾸는 이름은 쓰지 않는다.
+    title = safe_file_name(title)
+    if title in ('.', '..'):
+        return None
+    return semester, title
 
 
 def _nfc(name: str) -> str:
