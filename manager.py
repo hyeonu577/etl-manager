@@ -37,6 +37,8 @@ load_dotenv()
 
 # 이보다 큰 파일은 NAS에 자동 저장하지 않고 직접 받도록 안내한다.
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+# NAS 저장이 이 횟수만큼 연속으로 실패하면 직접 받도록 안내하고 헬스체크에 실패로 보고한다.
+MAX_UPLOAD_ATTEMPTS = 3
 
 
 def add_todolist(name, description, due_date, priority):
@@ -173,6 +175,48 @@ def mark_upload_pending(file_id):
             )
             conn.commit()
     return row is not None and row[0] == 'pending'
+
+
+def get_upload_failure(file_id):
+    """(연속 실패 횟수, 마지막 오류)를 돌려준다. 실패 기록이 없으면 None."""
+    with sqlite3.connect(get_db_path()) as conn:
+        return conn.execute(
+            'SELECT count, last_error FROM upload_failures WHERE file_id = ?', (file_id,)
+        ).fetchone()
+
+
+def record_upload_failure(file_id, error):
+    """연속 실패 횟수를 1 올리고 늘어난 횟수를 돌려준다."""
+    with sqlite3.connect(get_db_path()) as conn:
+        conn.execute(
+            'INSERT INTO upload_failures (file_id, count, last_error, updated_at) VALUES (?, 1, ?, ?) '
+            'ON CONFLICT(file_id) DO UPDATE SET count = count + 1, '
+            'last_error = excluded.last_error, updated_at = excluded.updated_at',
+            (file_id, error, current_time_text()),
+        )
+        conn.commit()
+        return conn.execute('SELECT count FROM upload_failures WHERE file_id = ?', (file_id,)).fetchone()[0]
+
+
+def clear_upload_failure(file_id):
+    with sqlite3.connect(get_db_path()) as conn:
+        conn.execute('DELETE FROM upload_failures WHERE file_id = ?', (file_id,))
+        conn.commit()
+
+
+def mark_gave_up(file_id, message):
+    """수동 안내로 넘긴 파일을 헬스체크 보고 대기로 표시한다. main이 보고한 뒤 지운다."""
+    with sqlite3.connect(get_db_path()) as conn:
+        conn.execute('UPDATE upload_failures SET gave_up_message = ? WHERE file_id = ?', (message, file_id))
+        conn.commit()
+
+
+def list_unreported_give_ups():
+    with sqlite3.connect(get_db_path()) as conn:
+        return conn.execute(
+            'SELECT file_id, gave_up_message FROM upload_failures '
+            'WHERE gave_up_message IS NOT NULL ORDER BY file_id'
+        ).fetchall()
 
 
 def send_once(step_key, title, send):
@@ -433,6 +477,17 @@ def notify_saved_file(text, body, body_hash, file_, result):
     )
 
 
+def give_up_upload(text, body, body_hash, file_, error):
+    """
+    NAS 저장을 포기하고 직접 받도록 안내한다. 헬스체크 보고는 main이 DB에서 모아 한다.
+    """
+    reason = f'NAS 저장 {MAX_UPLOAD_ATTEMPTS}회 연속 실패: {error}'
+    notify_manual_download(text, body, body_hash, file_, reason)
+    # 해시보다 먼저 남겨야 그 사이에 멈춰도 다음 실행이 포기 처리를 마치고 보고한다.
+    mark_gave_up(file_.id, f'{text} {reason}')
+    update_checked_item_list(body_hash, text)
+
+
 def upload_file(file_, semester_dir, course_title):
     """
     파일을 NAS에 저장하고 결과를 기록한다. 이미 저장한 기록이 있으면 다시 올리지 않는다.
@@ -473,8 +528,22 @@ def process_files(course, kst):
             notify_manual_download(text, body, body_hash, file, reason)
             update_checked_item_list(body_hash, text)
             continue
+        failure = get_upload_failure(file.id)
+        if failure is not None and failure[0] >= MAX_UPLOAD_ATTEMPTS:
+            # 지난 실행의 수동 안내가 도중에 멈췄다. 업로드는 다시 하지 않고 안내만 마저 보낸다.
+            give_up_upload(text, body, body_hash, file, failure[1])
+            continue
         semester_dir, course_title = parsed
-        result = upload_file(file, semester_dir, course_title)
+        try:
+            result = upload_file(file, semester_dir, course_title)
+        except NasUploadError as e:
+            count = record_upload_failure(file.id, str(e))
+            if count < MAX_UPLOAD_ATTEMPTS:
+                print(f'{text} NAS 저장 실패 ({count}/{MAX_UPLOAD_ATTEMPTS}): {e}')
+                continue
+            give_up_upload(text, body, body_hash, file, str(e))
+            continue
+        clear_upload_failure(file.id)
         notify_saved_file(text, body, body_hash, file, result)
         update_checked_item_list(body_hash, text)
 
@@ -527,31 +596,41 @@ def main():
 
     kst = ZoneInfo('Asia/Seoul')
     failures = []
-    courses = get_courses()
-    for course in courses:
-        try:
-            if course.access_restricted_by_date:
-                continue
-        except AttributeError:
-            pass
-
-        for process in (process_assignments, process_lectures, process_announcements,
-                        process_files, process_items):
+    try:
+        courses = get_courses()
+        for course in courses:
             try:
-                process(course, kst)
-            except (Unauthorized, Forbidden, ResourceDoesNotExist) as e:
-                print(f'{course.name} {process.__name__} 건너뜀: {e}')
-                continue
-            except LearningXError as e:
-                # 강의영상 마감만 놓치고 나머지 알림은 계속 보낸 뒤, 실행을 실패로 보고한다.
-                failure = f'{course.name} {process.__name__} 실패: {e}'
-                print(failure)
-                failures.append(failure)
+                if course.access_restricted_by_date:
+                    continue
+            except AttributeError:
+                pass
 
-    if failures:
-        ping_test(os.getenv('HEALTHCHECK_ETL_MANAGER') + '/fail', '\n'.join(failures))
-    else:
-        ping_test(os.getenv('HEALTHCHECK_ETL_MANAGER'))
+            for process in (process_assignments, process_lectures, process_announcements,
+                            process_files, process_items):
+                try:
+                    process(course, kst)
+                except (Unauthorized, Forbidden, ResourceDoesNotExist) as e:
+                    print(f'{course.name} {process.__name__} 건너뜀: {e}')
+                    continue
+                except LearningXError as e:
+                    # 강의영상 마감만 놓치고 나머지 알림은 계속 보낸 뒤, 실행을 실패로 보고한다.
+                    failure = f'{course.name} {process.__name__} 실패: {e}'
+                    print(failure)
+                    failures.append(failure)
+
+        # NAS 저장을 포기한 파일은 DB에 남겨 두었다가 보고한다. 이번 실행의 뒤쪽 처리가
+        # 건너뛰어졌거나 지난 실행이 도중에 멈췄어도 보고가 사라지지 않는다.
+        give_ups = list_unreported_give_ups()
+        failures.extend(message for _, message in give_ups)
+        if failures:
+            reported = ping_test(os.getenv('HEALTHCHECK_ETL_MANAGER') + '/fail', '\n'.join(failures))
+            if reported:
+                for file_id, _ in give_ups:
+                    clear_upload_failure(file_id)
+        else:
+            ping_test(os.getenv('HEALTHCHECK_ETL_MANAGER'))
+    finally:
+        close_nas()
 
 
 if __name__ == '__main__':

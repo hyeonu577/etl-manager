@@ -11,9 +11,10 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 import xxhash
+from canvasapi.exceptions import Forbidden
 
 import manager
-from nas import SaveResult
+from nas import NasUploadError, SaveResult
 from trash_etl import LearningXError
 
 
@@ -450,6 +451,111 @@ class ProcessFilesTest(ProcessFilesTestCase):
         self.self_email.assert_not_called()
 
 
+UPLOAD_ERROR = NasUploadError('NAS 접속 실패: TimeoutError')
+
+
+class UploadFailureTest(ProcessFilesTestCase):
+    def setUp(self):
+        super().setUp()
+        self.save_file.side_effect = UPLOAD_ERROR
+
+    def test_first_failure_sends_nothing_and_is_retried(self):
+        self.process_once()
+
+        self.self_email.assert_not_called()
+        self.add_todolist.assert_not_called()
+
+        self.save_file.side_effect = None
+        self.process_once()
+
+        self.assertEqual(self.add_todolist.call_args.kwargs['name'], f'{FILE_TEXT} 저장 확인')
+
+    def test_second_failure_does_not_fail_the_run(self):
+        self.process_once()
+        self.process_once()
+
+        self.self_email.assert_not_called()
+        self.add_todolist.assert_not_called()
+
+    def test_third_consecutive_failure_switches_to_manual_download(self):
+        for _ in range(3):
+            self.process_once()
+
+        self.assertEqual(manager.list_unreported_give_ups(),
+                         [(9001, f'{FILE_TEXT} NAS 저장 3회 연속 실패: NAS 접속 실패: TimeoutError')])
+        self.assertTrue(self.email_body().endswith(
+            '\n\nNAS 저장 3회 연속 실패: NAS 접속 실패: TimeoutError — 수동 다운로드 필요'))
+        self.assertEqual(self.add_todolist.call_args.kwargs['name'], f'{FILE_TEXT} 수동 다운로드')
+
+        self.process_once()
+
+        self.assertEqual(self.save_file.call_count, 3)
+
+    def test_failure_count_at_the_limit_switches_to_manual_download_without_uploading(self):
+        for _ in range(3):
+            manager.record_upload_failure(9001, 'NAS 저장 실패: OSError')
+
+        self.process_once()
+
+        self.save_file.assert_not_called()
+        self.assertIn(9001, [file_id for file_id, _ in manager.list_unreported_give_ups()])
+        self.assertTrue(self.email_body().endswith(
+            '\n\nNAS 저장 3회 연속 실패: NAS 저장 실패: OSError — 수동 다운로드 필요'))
+
+    def test_crash_during_the_manual_notice_is_finished_next_run_without_uploading(self):
+        self.process_once()
+        self.process_once()
+        self.add_todolist.side_effect = RuntimeError('todoist')
+        with self.assertRaises(RuntimeError):
+            self.process_once()
+
+        self.add_todolist.side_effect = None
+        self.process_once()
+
+        self.assertIn(9001, [file_id for file_id, _ in manager.list_unreported_give_ups()])
+        self.assertEqual(self.save_file.call_count, 3)
+        self.assertEqual(self.self_email.call_count, 1)
+        self.assertEqual(self.add_todolist.call_args.kwargs['name'], f'{FILE_TEXT} 수동 다운로드')
+
+    def test_file_saved_before_a_lost_response_still_gets_a_review_task(self):
+        # NAS로 옮기기는 성공했는데 응답이 끊겨 실패로 보였다.
+        self.process_once()
+
+        self.save_file.side_effect = None
+        self.save_file.return_value = SaveResult('already_present', NAS_PATH, 'h')
+        self.process_once()
+
+        self.assertEqual(self.add_todolist.call_args.kwargs['name'], f'{FILE_TEXT} 저장 확인')
+
+    def test_interrupted_save_survives_a_failed_retry(self):
+        # 옮긴 뒤 기록하기 전에 멈춘 실행 다음에, 재시도도 실패했다.
+        manager.mark_upload_pending(9001)
+        self.process_once()
+
+        self.save_file.side_effect = None
+        self.save_file.return_value = SaveResult('already_present', NAS_PATH, 'h')
+        self.process_once()
+
+        self.assertEqual(self.add_todolist.call_args.kwargs['name'], f'{FILE_TEXT} 저장 확인')
+
+    def test_success_resets_the_failure_count(self):
+        self.process_once()
+        self.process_once()
+        self.save_file.side_effect = None
+        self.process_once()
+
+        self.assertEqual(manager.record_upload_failure(9001, 'x'), 1)
+
+    def test_other_files_are_still_saved_after_one_fails(self):
+        self.get_files.return_value = [canvas_file(), canvas_file(id=9002, display_name='Ch06.pdf', filename='Ch06.pdf')]
+        self.save_file.side_effect = [UPLOAD_ERROR, SaveResult('saved', NAS_PATH, 'h')]
+
+        self.process_once()
+
+        self.add_todolist.assert_called_once()
+        self.assertEqual(self.add_todolist.call_args.kwargs['name'], '2026-2 응용전산물리 (001) Ch06.pdf 저장 확인')
+
+
 class FormatSizeTest(unittest.TestCase):
     def test_sizes_are_shown_in_binary_units(self):
         self.assertEqual(manager.format_size(512), '512 B')
@@ -485,9 +591,97 @@ class MainTest(ManagerTestCase):
         self.get_courses = self.patch(manager, 'get_courses', return_value=[COURSE])
         self.patch(manager, 'get_assignments', return_value=[])
         self.patch(manager, 'get_announcements', return_value=[])
-        self.patch(manager, 'get_files', return_value=[])
+        self.get_files = self.patch(manager, 'get_files', return_value=[])
         self.get_items = self.patch(manager, 'get_items', return_value=[])
         self.get_lectures = self.patch(manager, 'get_lectures', return_value=[lecture()])
+        # 실제 NAS에 접속하지 않게 한다.
+        self.patch(manager, 'iter_file_content', return_value=[b'x'])
+        self.save_file = self.patch(manager, 'save_file', return_value=SaveResult('saved', NAS_PATH, 'h'))
+        self.close_nas = self.patch(manager, 'close_nas')
+
+    def give_up_on_next_upload(self):
+        """파일 하나가 이미 두 번 실패했고, 이번 실행의 업로드도 실패한다."""
+        self.get_lectures.return_value = []
+        self.get_files.return_value = [canvas_file()]
+        self.save_file.side_effect = UPLOAD_ERROR
+        manager.record_upload_failure(9001, str(UPLOAD_ERROR))
+        manager.record_upload_failure(9001, str(UPLOAD_ERROR))
+
+    def pinged_urls(self):
+        return [call.args[0] for call in self.ping_test.call_args_list]
+
+    def test_nas_failure_below_the_limit_does_not_fail_the_run(self):
+        self.get_files.return_value = [canvas_file()]
+        self.save_file.side_effect = UPLOAD_ERROR
+
+        manager.main()
+
+        self.assertEqual(self.pinged_urls(), ['https://hc.example/abc/start', 'https://hc.example/abc'])
+
+    def test_file_given_up_after_three_failures_is_reported_as_a_failed_run(self):
+        self.give_up_on_next_upload()
+
+        manager.main()
+
+        self.assertEqual(self.pinged_urls()[-1], 'https://hc.example/abc/fail')
+        failure_message = self.ping_test.call_args.args[1]
+        self.assertIn('2026-2 응용전산물리 (001)', failure_message)
+        self.assertIn('Ch05 근구하기.pdf', failure_message)
+        self.assertIn('NAS 저장 3회 연속 실패', failure_message)
+
+    def test_give_up_is_reported_only_once(self):
+        self.give_up_on_next_upload()
+        manager.main()
+
+        manager.main()
+
+        self.assertEqual(self.pinged_urls()[-1], 'https://hc.example/abc')
+
+    def test_give_up_is_still_reported_when_a_later_file_request_is_forbidden(self):
+        self.give_up_on_next_upload()
+
+        def files_then_forbidden(course):
+            yield canvas_file()
+            raise Forbidden('forbidden')
+        self.get_files.side_effect = files_then_forbidden
+
+        manager.main()
+
+        self.assertEqual(self.pinged_urls()[-1], 'https://hc.example/abc/fail')
+        self.assertIn('NAS 저장 3회 연속 실패', self.ping_test.call_args.args[1])
+
+    def test_give_up_left_by_a_crashed_run_is_reported_next_run(self):
+        self.give_up_on_next_upload()
+        self.add_todolist.side_effect = RuntimeError('todoist')
+        with self.assertRaises(RuntimeError):
+            manager.main()
+
+        self.add_todolist.side_effect = None
+        manager.main()
+
+        self.assertEqual(self.pinged_urls()[-1], 'https://hc.example/abc/fail')
+        self.assertEqual(self.save_file.call_count, 1)
+
+    def test_give_up_report_is_kept_when_the_fail_ping_fails(self):
+        self.give_up_on_next_upload()
+        self.ping_test.return_value = False
+
+        manager.main()
+
+        self.assertNotEqual(manager.list_unreported_give_ups(), [])
+
+    def test_nas_connection_is_closed_at_the_end_of_the_run(self):
+        manager.main()
+
+        self.close_nas.assert_called_once()
+
+    def test_nas_connection_is_closed_even_when_the_run_crashes(self):
+        self.self_email.side_effect = RuntimeError
+
+        with self.assertRaises(RuntimeError):
+            manager.main()
+
+        self.close_nas.assert_called_once()
 
     def test_run_registers_open_lectures_and_reports_success(self):
         manager.main()
