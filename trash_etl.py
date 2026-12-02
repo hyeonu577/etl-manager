@@ -75,6 +75,21 @@ def get_files(course_):
     return files_
 
 
+def iter_file_content(file_):
+    """
+    Canvas 파일 내용을 조금씩 돌려준다. 반복을 시작할 때 요청을 보낸다.
+    requests는 다른 호스트로 리다이렉트될 때 Authorization 헤더를 떼어 낸다.
+    """
+    with requests.get(
+        file_.url,
+        headers={'Authorization': f'Bearer {os.getenv("CANVAS_API_KEY")}'},
+        stream=True,
+        timeout=REQUEST_TIMEOUT,
+    ) as response:
+        response.raise_for_status()
+        yield from response.iter_content(chunk_size=1024 * 1024)
+
+
 class ToolFormParser(HTMLParser):
     """Canvas의 도구 실행 페이지에서 LTI 자동 제출 폼(tool_form)의 주소와 입력값을 읽는다."""
 

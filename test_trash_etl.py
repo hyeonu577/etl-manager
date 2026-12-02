@@ -479,5 +479,31 @@ class GetLecturesTest(unittest.TestCase):
         self.assertEqual(get_lectures(OTHER_COURSE), [])
 
 
+class IterFileContentTest(unittest.TestCase):
+    FILE = SimpleNamespace(url='https://etl.example/files/9001/download?verifier=v')
+
+    def streamed_response(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        return response
+
+    def test_file_is_streamed_with_the_canvas_key(self):
+        response = self.streamed_response()
+        response.iter_content.return_value = iter([b'ab', b'cd'])
+        with mock.patch.dict(os.environ, {'CANVAS_API_KEY': 'key'}), \
+             mock.patch.object(trash_etl.requests, 'get', return_value=response) as get:
+            self.assertEqual(list(trash_etl.iter_file_content(self.FILE)), [b'ab', b'cd'])
+        get.assert_called_once_with(self.FILE.url, headers={'Authorization': 'Bearer key'},
+                                    stream=True, timeout=trash_etl.REQUEST_TIMEOUT)
+        response.raise_for_status.assert_called_once()
+
+    def test_http_error_is_raised(self):
+        response = self.streamed_response()
+        response.raise_for_status.side_effect = requests.HTTPError('403')
+        with mock.patch.object(trash_etl.requests, 'get', return_value=response):
+            with self.assertRaises(requests.HTTPError):
+                list(trash_etl.iter_file_content(self.FILE))
+
+
 if __name__ == '__main__':
     unittest.main()
