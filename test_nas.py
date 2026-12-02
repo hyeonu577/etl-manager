@@ -1,6 +1,7 @@
 import os
 import posixpath
 import stat
+import threading
 import unicodedata
 import unittest
 from types import SimpleNamespace
@@ -66,8 +67,10 @@ class FakeSftp:
         self.files = {}
         self.dirs = {'/home', '/home/Drive', '/home/Drive/서울대', NAS_ROOT, f'{NAS_ROOT}/{SEM}', COURSE_DIR}
         self.fail_with = None
+        self.operations = 0
 
     def check(self):
+        self.operations += 1
         if self.fail_with is not None:
             raise self.fail_with
 
@@ -141,7 +144,8 @@ class SaveFileTest(unittest.TestCase):
         nas.close()
         self.addCleanup(nas.close)
         self.fake = FakeSftp()
-        patcher = mock.patch.object(nas, 'connect_from_env', return_value=(self.fake, mock.Mock()))
+        self.transport = mock.Mock()
+        patcher = mock.patch.object(nas, 'connect_from_env', return_value=(self.fake, self.transport))
         self.connect = patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -222,6 +226,20 @@ class SaveFileTest(unittest.TestCase):
                 nas.save_file(SEM, '물리학 1', 'a.pdf', 7, 1, [b'x'])
         self.assertEqual(self.fake.files_under(NAS_STAGING_DIR), [])
 
+    def test_stalled_nas_is_not_used_again_for_the_rest_of_the_run(self):
+        # 작업이 시간 초과로 끝난 연결은 다시 쓰면 파일마다 시간 제한만큼 또 기다린다.
+        self.fake.fail_with = TimeoutError()
+        with self.assertRaisesRegex(NasUploadError, 'NAS 저장 실패: TimeoutError'):
+            nas.save_file(SEM, '물리학 1', 'a.pdf', 1, 1, [b'x'])
+        self.assertEqual(self.fake.operations, 1)
+
+        with self.assertRaisesRegex(NasUploadError, 'NAS 저장 실패: TimeoutError'):
+            nas.save_file(SEM, '물리학 1', 'b.pdf', 2, 1, [b'x'])
+
+        self.assertEqual(self.fake.operations, 1)
+        self.transport.close.assert_called()
+        self.connect.assert_called_once()
+
     def test_connection_failure_is_remembered_for_the_rest_of_the_run(self):
         self.connect.side_effect = NasUploadError('NAS 접속 실패: TimeoutError')
         for file_id in (1, 2):
@@ -260,6 +278,25 @@ class ConnectTest(unittest.TestCase):
         env = dict(self.ENV, NAS_SFTP_PORT='abc')
         with mock.patch.dict(os.environ, env, clear=True):
             with self.assertRaisesRegex(NasUploadError, 'NAS_SFTP_PORT'):
+                nas.connect_from_env()
+
+    def test_sftp_session_that_never_starts_is_an_upload_error(self):
+        # 로그인 뒤 SFTP 세션이 응답하지 않으면 paramiko는 시간 제한 없이 기다린다.
+        # 연결을 끊으면 그 대기가 예외로 끝난다.
+        closed = threading.Event()
+
+        def wait_until_closed(transport):
+            if closed.wait(timeout=2):
+                raise EOFError()
+            return mock.MagicMock()
+
+        with mock.patch.dict(os.environ, self.ENV, clear=True), \
+             mock.patch.object(nas, 'SFTP_SETUP_TIMEOUT', 0.05), \
+             mock.patch.object(nas.socket, 'create_connection'), \
+             mock.patch.object(nas.paramiko, 'Transport') as transport_class, \
+             mock.patch.object(nas.paramiko.SFTPClient, 'from_transport', side_effect=wait_until_closed):
+            transport_class.return_value.close.side_effect = closed.set
+            with self.assertRaisesRegex(NasUploadError, 'NAS 접속 실패: EOFError'):
                 nas.connect_from_env()
 
     def test_sftp_operations_get_a_timeout_and_keepalive(self):

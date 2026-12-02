@@ -7,6 +7,7 @@ Canvas 파일을 NAS(Synology)에 SFTP로 저장한다.
 import os
 import socket
 import stat
+import threading
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -20,6 +21,7 @@ NAS_STAGING_DIR = '/home/.etl-upload'
 CONNECT_TIMEOUT = 15
 SFTP_OPERATION_TIMEOUT = 60
 SFTP_KEEPALIVE = 30
+SFTP_SETUP_TIMEOUT = 60
 READ_CHUNK_SIZE = 1024 * 1024
 ENV_NAMES = ('NAS_HOST', 'NAS_SFTP_PORT', 'NAS_HYEONU_ID', 'NAS_HYEONU_PASSWORD')
 
@@ -60,11 +62,19 @@ def connect_from_env():
     try:
         sock = socket.create_connection((values['NAS_HOST'], port), timeout=CONNECT_TIMEOUT)
         transport = paramiko.Transport(sock)
-        transport.connect(username=values['NAS_HYEONU_ID'], password=values['NAS_HYEONU_PASSWORD'])
-        # create_connection의 타임아웃은 TCP 접속에만 걸리므로 접속 뒤의 작업에도 시간 제한을 둔다.
-        transport.set_keepalive(SFTP_KEEPALIVE)
-        sftp = paramiko.SFTPClient.from_transport(transport)
-        sftp.get_channel().settimeout(SFTP_OPERATION_TIMEOUT)
+        # 로그인과 SFTP 세션 시작에는 paramiko가 시간 제한 없이 기다리는 곳이 있다.
+        # 시간이 지나면 연결을 끊어 그 대기를 예외로 끝낸다.
+        watchdog = threading.Timer(SFTP_SETUP_TIMEOUT, transport.close)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            transport.connect(username=values['NAS_HYEONU_ID'], password=values['NAS_HYEONU_PASSWORD'])
+            # create_connection의 타임아웃은 TCP 접속에만 걸리므로 접속 뒤의 작업에도 시간 제한을 둔다.
+            transport.set_keepalive(SFTP_KEEPALIVE)
+            sftp = paramiko.SFTPClient.from_transport(transport)
+            sftp.get_channel().settimeout(SFTP_OPERATION_TIMEOUT)
+        finally:
+            watchdog.cancel()
         return sftp, transport
     except Exception as e:
         if transport is not None:
@@ -77,7 +87,7 @@ def connect_from_env():
 def _get_sftp():
     global _connection, _connect_error
     if _connect_error is not None:
-        # 접속에 실패한 실행에서는 파일마다 다시 접속하지 않는다.
+        # 접속에 실패했거나 연결이 끊긴 실행에서는 파일마다 다시 접속하지 않는다.
         raise _connect_error
     if _connection is None:
         try:
@@ -88,17 +98,30 @@ def _get_sftp():
     return _connection[0]
 
 
-def close():
-    """연결을 닫고 이번 실행의 접속 실패 기록도 지운다."""
+def _drop_connection(error):
+    """연결을 닫고, error가 있으면 이번 실행의 나머지 파일을 그 오류로 바로 실패시킨다."""
     global _connection, _connect_error
     if _connection is not None:
-        for resource in _connection:
+        sftp, transport = _connection
+        # transport를 먼저 닫아야 멈춘 NAS에 sftp.close가 응답을 기다리지 않는다.
+        for resource in (transport, sftp):
             try:
                 resource.close()
             except Exception:
                 pass
     _connection = None
-    _connect_error = None
+    _connect_error = error
+
+
+def _is_connection_broken(error):
+    if isinstance(error, (TimeoutError, EOFError, paramiko.SSHException)):
+        return True
+    return _connection is not None and not _connection[1].is_active()
+
+
+def close():
+    """연결을 닫고 이번 실행의 접속 실패 기록도 지운다."""
+    _drop_connection(None)
 
 
 def _ensure_dir(sftp, path):
@@ -198,5 +221,11 @@ def save_file(semester_dir: str, course_title: str, file_name: str, file_id: int
         _remove_quietly(sftp, part_path)
         raise
     except Exception as e:
-        _remove_quietly(sftp, part_path)
-        raise NasUploadError(f'NAS 저장 실패: {type(e).__name__}') from None
+        error = NasUploadError(f'NAS 저장 실패: {type(e).__name__}')
+        if _is_connection_broken(e):
+            # 멈춘 연결을 계속 쓰면 파일마다 시간 제한만큼 기다린다. 임시 파일은 Drive 밖이라
+            # 지우지 않고 남겨 두며, 다음 실행이 같은 이름으로 덮어쓴다.
+            _drop_connection(error)
+        else:
+            _remove_quietly(sftp, part_path)
+        raise error from None
