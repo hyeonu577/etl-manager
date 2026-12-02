@@ -1,3 +1,4 @@
+import dataclasses
 import datetime
 import os
 import sqlite3
@@ -23,13 +24,19 @@ from trash_etl import (
     get_items,
     get_lectures,
     is_available,
+    iter_file_content,
 )
+from nas import NasUploadError, SaveResult, save_file, close as close_nas
+from nas_path import parse_course_name, safe_file_name
 from true_calendar import true_calendar
 from true_email import true_email
 from true_line import true_line
 
 
 load_dotenv()
+
+# 이보다 큰 파일은 NAS에 자동 저장하지 않고 직접 받도록 안내한다.
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 
 
 def add_todolist(name, description, due_date, priority):
@@ -75,6 +82,24 @@ def init_db():
                 created_at TEXT
             )
         ''')
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS uploaded_files (
+                file_id INTEGER PRIMARY KEY,
+                remote_path TEXT,
+                outcome TEXT,
+                content_hash TEXT,
+                uploaded_at TEXT
+            )
+        ''')
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS upload_failures (
+                file_id INTEGER PRIMARY KEY,
+                count INTEGER,
+                last_error TEXT,
+                updated_at TEXT,
+                gave_up_message TEXT
+            )
+        ''')
         conn.commit()
 
 
@@ -104,6 +129,60 @@ def is_checked(hash_value):
         result = cursor.fetchone()
 
     return result is not None
+
+
+def current_time_text():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_upload_record(file_id):
+    """
+    NAS 저장이 끝난 파일의 기록(SaveResult)을 돌려준다. 없거나 아직 진행 중(pending)이면 None.
+    """
+    with sqlite3.connect(get_db_path()) as conn:
+        row = conn.execute(
+            'SELECT outcome, remote_path, content_hash FROM uploaded_files WHERE file_id = ?', (file_id,)
+        ).fetchone()
+    if row is None or row[0] == 'pending':
+        return None
+    return SaveResult(*row)
+
+
+def save_upload_record(file_id, result):
+    with sqlite3.connect(get_db_path()) as conn:
+        conn.execute(
+            'INSERT OR REPLACE INTO uploaded_files (file_id, remote_path, outcome, content_hash, uploaded_at) '
+            'VALUES (?, ?, ?, ?, ?)',
+            (file_id, result.remote_path, result.outcome, result.content_hash, current_time_text()),
+        )
+        conn.commit()
+
+
+def mark_upload_pending(file_id):
+    """
+    업로드를 시작한다고 기록하고, 이전 시도가 기록 없이 끝났는지(pending이 남아 있었는지) 돌려준다.
+    pending은 save_upload_record가 덮어쓰기 전에는 지우지 않는다. 옮기기는 성공했는데
+    응답이 끊겨 실패로 보인 경우에도 그 파일을 이 자동화가 만든 것으로 알아보기 위해서다.
+    """
+    with sqlite3.connect(get_db_path()) as conn:
+        row = conn.execute('SELECT outcome FROM uploaded_files WHERE file_id = ?', (file_id,)).fetchone()
+        if row is None:
+            conn.execute(
+                'INSERT INTO uploaded_files (file_id, outcome, uploaded_at) VALUES (?, ?, ?)',
+                (file_id, 'pending', current_time_text()),
+            )
+            conn.commit()
+    return row is not None and row[0] == 'pending'
+
+
+def send_once(step_key, title, send):
+    """
+    성공으로 기록된 알림 단계는 다시 보내지 않는다. 보낸 직후 기록 전에 멈추면 중복될 수 있다.
+    """
+    if is_checked(step_key):
+        return
+    send()
+    update_checked_item_list(step_key, title)
 
 
 def get_checked_item_list():
@@ -180,6 +259,16 @@ def summarize_announcement(announcement_body):
     except Exception as e:
         print(f"요약 중 에러 발생: {e}")
         return f"요약 중 에러 발생: {e}"
+
+
+def format_size(num_bytes):
+    if num_bytes < 1024:
+        return f'{num_bytes} B'
+    size = float(num_bytes)
+    for unit in ('KB', 'MB', 'GB'):
+        size /= 1024
+        if size < 1024 or unit == 'GB':
+            return f'{size:.1f} {unit}'
 
 
 def get_xxh3_128(string):
@@ -306,26 +395,87 @@ def process_announcements(course, kst):
         update_checked_item_list(body_hash, text)
 
 
+def notify_file(text, body, body_hash, email_extra, task_name=None, task_description=None):
+    """
+    파일 알림을 단계마다 한 번만 보낸다. task_name이 없으면 Todoist 작업은 만들지 않는다.
+    """
+    send_once(f'{body_hash}:email', text,
+              lambda: true_email.self_email(f'[etl] {text}', f'{body}\n\n{email_extra}'))
+    if task_name is not None:
+        send_once(f'{body_hash}:todoist', text,
+                  lambda: add_todolist(name=task_name, description=task_description,
+                                       due_date='today', priority=3))
+
+
+def notify_manual_download(text, body, body_hash, file_, reason):
+    """
+    NAS에 자동 저장하지 않은 파일을 직접 받도록 알린다. 해시 기록은 호출한 쪽이 한다.
+    """
+    notify_file(
+        text, body, body_hash,
+        email_extra=f'{reason} — 수동 다운로드 필요',
+        task_name=f'{text} 수동 다운로드',
+        task_description=f'{reason}\n크기: {format_size(file_.size)}\neTL 링크: {file_.url}',
+    )
+
+
+def notify_saved_file(text, body, body_hash, file_, result):
+    size = format_size(file_.size)
+    if result.outcome == 'already_present':
+        # 같은 내용의 파일이 이미 NAS에 있으므로 새로 검토할 것이 없다.
+        notify_file(text, body, body_hash, email_extra=f'NAS에 이미 있음: {result.remote_path}\n\n크기: {size}')
+        return
+    notify_file(
+        text, body, body_hash,
+        email_extra=f'NAS 경로: {result.remote_path}\n\n크기: {size}',
+        task_name=f'{text} 저장 확인',
+        task_description=f'NAS 경로: {result.remote_path}\n크기: {size}\neTL 링크: {file_.url}',
+    )
+
+
+def upload_file(file_, semester_dir, course_title):
+    """
+    파일을 NAS에 저장하고 결과를 기록한다. 이미 저장한 기록이 있으면 다시 올리지 않는다.
+    """
+    result = get_upload_record(file_.id)
+    if result is not None:
+        return result
+    interrupted = mark_upload_pending(file_.id)
+    result = save_file(semester_dir, course_title, safe_file_name(file_.display_name),
+                       file_.id, file_.size, iter_file_content(file_))
+    if interrupted and result.outcome == 'already_present':
+        # 이전 시도가 옮긴 뒤 기록하지 못했을 수 있다. 검토 작업이 빠지는 것보다 남는 편이 낫다.
+        result = dataclasses.replace(result, outcome='saved')
+    save_upload_record(file_.id, result)
+    return result
+
+
 def process_files(course, kst):
     files = get_files(course)
     for file in files:
         if file.locked_for_user:
             continue
         text = f'{course.name} {file.display_name}'
-        title = f'[etl] {text}'
+        # 이전 버전과 같은 문자열로 해시해야 이미 알린 파일을 다시 처리하지 않는다.
         body = f'{text}\n\n타입: 파일\n\n파일명: {file.filename}\n\n링크: {file.url}'
         body_hash = get_xxh3_128(body)
         print(text)
         if is_checked(body_hash):
             print('pass')
             continue
-        true_email.self_email(title, body)
-        add_todolist(
-            name=text,
-            description=f'{file.url}',
-            due_date='this Saturday',
-            priority=3
-        )
+        parsed = parse_course_name(course.name)
+        if parsed is None:
+            notify_manual_download(text, body, body_hash, file, 'NAS 자동 저장 안 함: 학기를 알 수 없는 강의')
+            update_checked_item_list(body_hash, text)
+            continue
+        if file.size > MAX_UPLOAD_BYTES:
+            reason = f'NAS 자동 저장 안 함: 용량 {format_size(file.size)} ({format_size(MAX_UPLOAD_BYTES)} 초과)'
+            notify_manual_download(text, body, body_hash, file, reason)
+            update_checked_item_list(body_hash, text)
+            continue
+        semester_dir, course_title = parsed
+        result = upload_file(file, semester_dir, course_title)
+        notify_saved_file(text, body, body_hash, file, result)
         update_checked_item_list(body_hash, text)
 
 

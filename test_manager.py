@@ -2,6 +2,7 @@ import contextlib
 import datetime
 import io
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +13,7 @@ from zoneinfo import ZoneInfo
 import xxhash
 
 import manager
+from nas import SaveResult
 from trash_etl import LearningXError
 
 
@@ -298,6 +300,179 @@ class ProcessItemsTest(ManagerTestCase):
         manager.process_items(COURSE, KST)
 
         self.self_email.assert_called_once_with(*self.MODULE_ITEM_EMAIL)
+
+
+NAS_PATH = '/home/Drive/서울대/대학원/2026년 2학기/응용전산물리/Ch05 근구하기.pdf'
+FILE_URL = 'https://etl.example/files/9001/download?verifier=v'
+FILE_TEXT = '2026-2 응용전산물리 (001) Ch05 근구하기.pdf'
+# 이전 버전이 같은 파일을 알렸을 때 해시한 본문. 이 문자열이 바뀌면 기존 기록이 모두 새 파일로 보인다.
+OLD_BODY = f'{FILE_TEXT}\n\n타입: 파일\n\n파일명: Ch05.pdf\n\n링크: {FILE_URL}'
+
+
+def canvas_file(**overrides):
+    values = {'id': 9001, 'display_name': 'Ch05 근구하기.pdf', 'filename': 'Ch05.pdf',
+              'url': FILE_URL, 'size': 1234, 'locked_for_user': False}
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+class ProcessFilesTestCase(ManagerTestCase):
+    def setUp(self):
+        super().setUp()
+        self.get_files = self.patch(manager, 'get_files', return_value=[canvas_file()])
+        self.patch(manager, 'iter_file_content', return_value=[b'x'])
+        self.save_file = self.patch(manager, 'save_file', return_value=SaveResult('saved', NAS_PATH, 'h'))
+
+    def process_once(self, course=COURSE):
+        manager.process_files(course, KST)
+
+    def email_body(self):
+        return self.self_email.call_args.args[1]
+
+
+class ProcessFilesTest(ProcessFilesTestCase):
+    def test_new_file_is_saved_to_its_course_folder(self):
+        self.process_once()
+
+        self.assertEqual(self.save_file.call_args.args[:5],
+                         ('2026년 2학기', '응용전산물리', 'Ch05 근구하기.pdf', 9001, 1234))
+
+    def test_saved_file_is_emailed_with_its_nas_path_and_size(self):
+        self.process_once()
+
+        self.self_email.assert_called_once_with(
+            f'[etl] {FILE_TEXT}', f'{OLD_BODY}\n\nNAS 경로: {NAS_PATH}\n\n크기: 1.2 KB')
+
+    def test_saved_file_adds_a_review_task_due_today(self):
+        self.process_once()
+
+        self.add_todolist.assert_called_once_with(
+            name=f'{FILE_TEXT} 저장 확인',
+            description=f'NAS 경로: {NAS_PATH}\n크기: 1.2 KB\neTL 링크: {FILE_URL}',
+            due_date='today',
+            priority=3,
+        )
+
+    def test_file_already_on_the_nas_is_emailed_without_a_task(self):
+        self.save_file.return_value = SaveResult('already_present', NAS_PATH, 'h')
+
+        self.process_once()
+
+        self.assertEqual(self.email_body(), f'{OLD_BODY}\n\nNAS에 이미 있음: {NAS_PATH}\n\n크기: 1.2 KB')
+        self.add_todolist.assert_not_called()
+
+    def test_file_announced_by_an_earlier_version_is_not_saved(self):
+        manager.update_checked_item_list(manager.get_xxh3_128(OLD_BODY), 't')
+
+        self.process_once()
+
+        self.save_file.assert_not_called()
+        self.self_email.assert_not_called()
+
+    def test_file_is_handled_only_once(self):
+        self.process_once()
+        self.process_once()
+
+        self.assertEqual(self.save_file.call_count, 1)
+        self.assertEqual(self.self_email.call_count, 1)
+
+    def test_file_saved_before_a_failed_notification_is_not_uploaded_again(self):
+        self.self_email.side_effect = [RuntimeError('smtp'), None]
+        with self.assertRaises(RuntimeError):
+            self.process_once()
+
+        self.process_once()
+
+        self.assertEqual(self.save_file.call_count, 1)
+        self.assertEqual(self.add_todolist.call_args.kwargs['name'], f'{FILE_TEXT} 저장 확인')
+
+    def test_task_failure_does_not_resend_the_email(self):
+        self.add_todolist.side_effect = [RuntimeError('todoist'), None]
+        with self.assertRaises(RuntimeError):
+            self.process_once()
+
+        self.process_once()
+
+        self.assertEqual(self.self_email.call_count, 1)
+        self.assertEqual(self.add_todolist.call_count, 2)
+        self.assertEqual(self.save_file.call_count, 1)
+
+    def test_file_saved_by_an_interrupted_run_still_gets_a_review_task(self):
+        # 지난 실행이 NAS로 옮긴 뒤 기록하기 전에 멈췄다.
+        manager.mark_upload_pending(9001)
+        self.save_file.return_value = SaveResult('already_present', NAS_PATH, 'h')
+
+        self.process_once()
+
+        self.assertEqual(self.add_todolist.call_args.kwargs['name'], f'{FILE_TEXT} 저장 확인')
+        self.assertIn('NAS 경로: ', self.email_body())
+
+    def test_file_of_exactly_200_mb_is_saved(self):
+        self.get_files.return_value = [canvas_file(size=200 * 1024 * 1024)]
+
+        self.process_once()
+
+        self.save_file.assert_called_once()
+
+    def test_file_larger_than_200_mb_is_left_for_manual_download(self):
+        self.get_files.return_value = [canvas_file(size=int(1.2 * 1024 ** 3))]
+
+        self.process_once()
+
+        self.save_file.assert_not_called()
+        self.assertTrue(self.email_body().endswith(
+            '\n\nNAS 자동 저장 안 함: 용량 1.2 GB (200.0 MB 초과) — 수동 다운로드 필요'))
+        self.add_todolist.assert_called_once_with(
+            name=f'{FILE_TEXT} 수동 다운로드',
+            description=f'NAS 자동 저장 안 함: 용량 1.2 GB (200.0 MB 초과)\n크기: 1.2 GB\neTL 링크: {FILE_URL}',
+            due_date='today',
+            priority=3,
+        )
+
+        self.process_once()
+
+        self.assertEqual(self.self_email.call_count, 1)
+        self.assertEqual(self.add_todolist.call_count, 1)
+
+    def test_file_in_course_with_unknown_semester_is_left_for_manual_download(self):
+        self.process_once(SimpleNamespace(id=1, name='Canvas 사용 안내'))
+
+        self.assertTrue(self.email_body().endswith(
+            'NAS 자동 저장 안 함: 학기를 알 수 없는 강의 — 수동 다운로드 필요'))
+        self.save_file.assert_not_called()
+
+    def test_locked_file_is_ignored(self):
+        self.get_files.return_value = [canvas_file(locked_for_user=True)]
+
+        self.process_once()
+
+        self.save_file.assert_not_called()
+        self.self_email.assert_not_called()
+
+
+class FormatSizeTest(unittest.TestCase):
+    def test_sizes_are_shown_in_binary_units(self):
+        self.assertEqual(manager.format_size(512), '512 B')
+        self.assertEqual(manager.format_size(1234), '1.2 KB')
+        self.assertEqual(manager.format_size(350 * 1024 * 1024), '350.0 MB')
+        self.assertEqual(manager.format_size(int(1.2 * 1024 ** 3)), '1.2 GB')
+
+
+class InitDbTest(unittest.TestCase):
+    def test_init_db_adds_upload_tables_to_an_existing_db(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / 'checked_items.db'
+            with sqlite3.connect(db_path) as conn:
+                conn.execute('CREATE TABLE checked_items (hash_value TEXT PRIMARY KEY, title TEXT, created_at TEXT)')
+                conn.execute("INSERT INTO checked_items VALUES ('abc', 'old', '2026-01-01 00:00:00')")
+            with mock.patch.object(manager, 'get_db_path', return_value=db_path):
+                manager.init_db()
+            with sqlite3.connect(db_path) as conn:
+                rows = conn.execute('SELECT hash_value FROM checked_items').fetchall()
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+        self.assertEqual(rows, [('abc',)])
+        self.assertTrue({'uploaded_files', 'upload_failures'} <= tables)
 
 
 class MainTest(ManagerTestCase):
